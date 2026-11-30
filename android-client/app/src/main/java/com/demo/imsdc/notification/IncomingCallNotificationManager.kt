@@ -27,7 +27,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 private const val TAG = "IncomingCallNotif"
-private const val CHANNEL_ID = "incoming_calls"
+// The channel is silent: startRingtoneAndVibration() rings, and a channel sound rang a second time on top of it.
+// A new id because Android keeps an existing channel's sound; the old channel is deleted below.
+private const val CHANNEL_ID = "incoming_calls_silent"
+private const val OLD_CHANNEL_ID = "incoming_calls"
 private const val NOTIFICATION_ID = 2001
 private const val ACTION_DECLINE_CALL = "com.demo.imsdc.ACTION_DECLINE_NOTIFICATION_CALL"
 
@@ -88,16 +91,11 @@ object IncomingCallNotificationManager {
             ).apply {
                 description = "Thông báo cuộc gọi thoại & video IMS DC đến"
                 lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
-                enableVibration(true)
-                vibrationPattern = longArrayOf(0, 1000, 1000, 1000, 1000)
-                val audioAttributes = AudioAttributes.Builder()
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                    .build()
-                val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                setSound(ringtoneUri, audioAttributes)
+                enableVibration(false)
+                setSound(null, null)
                 setBypassDnd(true)
             }
+            nm.deleteNotificationChannel(OLD_CHANNEL_ID)
             nm.createNotificationChannel(channel)
             Log.i(TAG, "Notification channel '$CHANNEL_ID' created/ensured")
         }

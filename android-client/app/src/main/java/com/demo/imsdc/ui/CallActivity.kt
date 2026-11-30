@@ -23,8 +23,6 @@ import com.demo.imsdc.media.RtpMediaManager
 import android.app.KeyguardManager
 import android.media.AudioAttributes
 import android.media.AudioManager
-import android.media.Ringtone
-import android.media.RingtoneManager
 import android.media.ToneGenerator
 import android.os.Build
 import android.view.SurfaceHolder
@@ -352,7 +350,6 @@ class CallActivity : AppCompatActivity() {
     private var isCallActiveUiShown = false
     private var isVideoEnabled = false
     @Volatile internal var isEndingCall = false
-    private var ringtone: Ringtone? = null
 
     private val debugReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -670,19 +667,7 @@ class CallActivity : AppCompatActivity() {
             refreshHoldAvailable()
         }
 
-        // Wake screen + show on lockscreen for incoming calls. Not for one cancelled while this screen was opening
-        // (closed in initAndStart, once this screen is set up).
-        if (isIncoming && incomingStillRinging(intent)) {
-            // Play default ringtone
-            try {
-                val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-                ringtone = RingtoneManager.getRingtone(applicationContext, ringtoneUri)
-                ringtone?.play()
-                Log.i(TAG, "🔔 Incoming call - ringtone playing")
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to play ringtone: ${e.message}")
-            }
-        }
+        // Ringing is IncomingCallNotificationManager's alone: a second ringtone here played on top of it.
 
         binding = ActivityCallBinding.inflate(layoutInflater)
         setContentView(binding.root)
@@ -732,7 +717,6 @@ class CallActivity : AppCompatActivity() {
         val ringingId = SipManager.shared?.currentCallId
         Log.i(TAG, "Incoming call $callId ended before the call screen opened: closing it (ringing now: $ringingId)")
         isEndingCall = true
-        try { ringtone?.stop() } catch (_: Exception) {}
         // Another call ringing now keeps its notification and ringtone.
         if (ringingId == null || ringingId.removePrefix("b2b_") == callId.removePrefix("b2b_")) {
             IncomingCallNotificationManager.dismiss(this)
@@ -1211,9 +1195,6 @@ class CallActivity : AppCompatActivity() {
                 closeOpenPickers()
                 if (::miniAppManager.isInitialized) miniAppManager.resetShare()
                 stopRingbackTone()
-                // A call that was still ringing here: silence the ringtone now, not at onDestroy, which
-                // Android runs some time after finish() (the cancelled call kept ringing meanwhile).
-                try { ringtone?.stop() } catch (_: Exception) {}
                 // The peer hung up: silence the call now. Media, timer and the call notification used to
                 // keep running until onDestroy, after the "ended" label had shown for 1.5 s.
                 com.demo.imsdc.call.CallService.stop(this@CallActivity)
@@ -1729,8 +1710,6 @@ class CallActivity : AppCompatActivity() {
     private fun handleIncomingCall(remoteSdp: String, incomingCallId: String, rawSdp: String) {
         // Answered: Gần đây shows it as an incoming call, not a missed one (GD_16).
         if (::remoteUser.isInitialized) CallHistory.markAnswered(this, remoteUser)
-        // Stop ringtone when processing incoming call
-        try { ringtone?.stop() } catch (_: Exception) {}
         IncomingCallNotificationManager.dismiss(this)
         isDataChannelsOpened = false
         // Cấu hình địa chỉ đích cho RTP (nếu có SDP Offer ngay)
@@ -1997,7 +1976,6 @@ class CallActivity : AppCompatActivity() {
         Log.i(TAG, "Ending call (${if (established) "BYE" else "CANCEL"})...")
         IncomingCallNotificationManager.dismiss(this)
         stopRingbackTone()
-        try { ringtone?.stop() } catch (_: Exception) {}
         isDataChannelsOpened = false
         stopCallTimer()
         stopRtpInBackground()
@@ -2106,9 +2084,6 @@ class CallActivity : AppCompatActivity() {
         } ?: false
         if (!superseded && !otherRinging) IncomingCallNotificationManager.dismiss(this)
         stopRingbackTone()
-        // Stop ringtone if still playing
-        try { ringtone?.stop() } catch (_: Exception) {}
-        ringtone = null
         isDataChannelsOpened = false
         try {
             unregisterReceiver(debugReceiver)
