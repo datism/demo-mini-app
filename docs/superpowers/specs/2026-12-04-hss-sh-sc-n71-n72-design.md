@@ -15,7 +15,7 @@ over either protocol:
 | DCSF | **Sc** | **N72** (`Nhss_ImsSDM`) | `DCSF-DATA` |
 
 "Basic" means **repository data only**: read, create/update, and optionally subscribe/notify. Each client
-chooses its protocol in config.
+chooses its transport (`HSS_TRANSPORT=diameter|http`) and its payload format (`HSS_DATA_FORMAT=xml|json`) by environment variable (§7.1).
 
 ## 2. Spec references (versions checked)
 
@@ -69,16 +69,36 @@ type RepoData struct {
 
 ### 4.2 Payload inside ServiceData (shared by all four interfaces)
 
-**Decision: the payload is a small XML element, and its exact bytes are what both protocols carry.**
-- Sh/Sc: the element goes inside `<ServiceData>` as is (the XSD defines `ServiceData` as `xs:any`, one
-  element).
-- N71/N72: the same bytes go base64-encoded in the JSON `serviceData`. 29.562 types it as
-  `string, format: byte`.
+There are **two independent choices**, and both are set by environment variable (§7):
 
-As a result, one HSS record reads the same through Sh and through N71, or through Sc and through N72. A
-real HSS that serves both interfaces stores one transparent value and exposes it both ways.
+| Choice | Env var | Values | What it changes |
+|---|---|---|---|
+| Transport | `HSS_TRANSPORT` | `diameter` / `http` / `none` | Envelope: Diameter means Sh-Data **XML** in the User-Data AVP (Sh for the IMS AS, Sc for the DCSF). HTTP means `RepositoryData` **JSON** (N71 for the IMS AS, N72 for the DCSF). The 3GPP specs fix this envelope; it cannot be changed. |
+| Data format | `HSS_DATA_FORMAT` | `xml` / `json` | The payload *inside* ServiceData / serviceData (our own content, which 3GPP leaves to the operator) |
 
-IMS AS payload (`DC-PROFILE`):
+That gives four combinations per NF:
+
+| `HSS_TRANSPORT` | `HSS_DATA_FORMAT` | On the wire |
+|---|---|---|
+| `diameter` | `xml` | `<ServiceData><DcProfile>…</DcProfile></ServiceData>` |
+| `diameter` | `json` | `<ServiceData><Json>{"dcEnabled":true,…}</Json></ServiceData>`: the JSON text is XML-escaped inside one `<Json>` element, because the XSD requires one element (`xs:any`) |
+| `http` | `xml` | `"serviceData": base64("<DcProfile>…</DcProfile>")` |
+| `http` | `json` | `"serviceData": base64("{\"dcEnabled\":true,…}")` |
+
+Rules:
+- **Writing** uses `HSS_DATA_FORMAT`.
+- **Reading auto-detects** the format, so a reader never fails because the data was written in the
+  other format:
+  - first non-space byte is `{` → JSON;
+  - `<Json>` wrapper → unwrap, then JSON;
+  - anything else starting with `<` → XML.
+- The canonical value stored in the HSS is the payload bytes: the XML element, or the JSON text. On HTTP
+  they are base64-encoded. On Diameter an XML element is embedded as is, and JSON is wrapped in `<Json>`.
+  So data written over Sh can be read over N71, and data written over Sc can be read over N72.
+- Recommended default: `HSS_DATA_FORMAT=xml`. It needs no wrapper on Diameter and matches how most HSSs
+  store Sh repository data.
+
+IMS AS payload (`DC-PROFILE`), XML form:
 ```xml
 <DcProfile>
   <DcEnabled>true</DcEnabled>          <!-- required: may this user use IMS DC -->
@@ -97,9 +117,29 @@ choice:
 </DcsfData>
 ```
 
-Go types with `encoding/xml` tags: `DcProfile` and `DcsfData`. Unknown child elements are ignored on read
-and kept on read-modify-write: re-marshal from a struct that also keeps the unparsed elements
-(`,any` field).
+The same payloads in JSON form:
+```json
+{ "dcEnabled": true, "standaloneDc": false }
+```
+```json
+{ "allowedApps": ["whiteboard", "caro"], "appListUrl": "https://dcsf.example.com/apps/1002", "lastApp": "whiteboard" }
+```
+
+Go types `DcProfile` and `DcsfData` carry both `xml:` and `json:` tags with the names above (XML
+PascalCase, JSON camelCase). For example:
+```go
+type DcsfData struct {
+    XMLName     xml.Name `xml:"DcsfData" json:"-"`
+    AllowedApps []string `xml:"AllowedApp" json:"allowedApps,omitempty"`
+    AppListUrl  string   `xml:"AppListUrl,omitempty" json:"appListUrl,omitempty"`
+    LastApp     string   `xml:"LastApp,omitempty" json:"lastApp,omitempty"`
+}
+// payload.go
+func EncodePayload(v any, format string) ([]byte, error) // "xml" | "json"
+func DecodePayload(b []byte, v any) error                // auto-detects xml / <Json> / json
+```
+Unknown fields are ignored on read. In phase 1, read-modify-write of `LastApp` re-marshals only the known
+fields; that is acceptable because only this project writes these service indications.
 
 ### 4.3 Sh-Data XML (Sh and Sc transport encoding)
 
@@ -290,7 +330,56 @@ Diameter library choice: **hand-written minimal codec.** It needs about 20 AVPs 
 
 ## 7. Configuration
 
-Add to `config/sys_config.json` and to `internal/config.Config`:
+### 7.1 Environment variables (main switch)
+
+The repo already uses env overrides (`MF_EXTERNAL_IP`, `RINGING_TIMEOUT_SEC`, `REDIS_HOST`, and others).
+The IMS AS and the DCSF each run in their own container, so both use **the same variable names** and each
+service sets its own values in `docker-compose.yml` / k8s.
+
+**Precedence:** env var > `sys_config.json` > default.
+
+| Env var | Values | Default | Meaning |
+|---|---|---|---|
+| `HSS_TRANSPORT` | `diameter` \| `http` \| `none` | `none` | IMS AS: `diameter` = Sh, `http` = N71. DCSF: `diameter` = Sc, `http` = N72. `none` = no HSS access (today's behaviour) |
+| `HSS_DATA_FORMAT` | `xml` \| `json` | `xml` | Payload format written inside ServiceData / serviceData (§4.2) |
+| `HSS_SERVICE_INDICATION` | string | IMS AS `DC-PROFILE`, DCSF `DCSF-DATA` | Repository data key |
+| `HSS_FAIL_OPEN` | `true` \| `false` | `true` | If the HSS is unreachable: `true` allows DC with the default policy |
+| `HSS_TIMEOUT_MS` | int | `2000` | Per-request timeout (Diameter answer or HTTP response) |
+| `HSS_DIAMETER_HOST` | host/IP | n/a | HSS Diameter peer address (required when `diameter`) |
+| `HSS_DIAMETER_PORT` | int | `3868` | |
+| `HSS_DIAMETER_ORIGIN_HOST` | DiameterIdentity | `<service>.<domains.ims>` | Our Origin-Host, e.g. `ims-as.ims.mnc001.mcc452.3gppnetwork.org` |
+| `HSS_DIAMETER_ORIGIN_REALM` | realm | `domains.ims` | |
+| `HSS_DIAMETER_DEST_REALM` | realm | `domains.ims` | |
+| `HSS_DIAMETER_DEST_HOST` | DiameterIdentity | unset | Optional Destination-Host |
+| `HSS_DIAMETER_WATCHDOG_SEC` | int | `30` | DWR interval |
+| `HSS_HTTP_API_ROOT` | URL | n/a | HSS `{apiRoot}` (required when `http`), e.g. `http://fake-hss:8090`. `http://` means h2c, `https://` means TLS |
+| `HSS_PROFILE_CACHE_SEC` | int | `600` | IMS AS only: `DC-PROFILE` cache TTL |
+
+Startup validation: an unknown `HSS_TRANSPORT` or `HSS_DATA_FORMAT` value, or a missing
+`HSS_DIAMETER_HOST` / `HSS_HTTP_API_ROOT` for the chosen transport, makes the NF exit with a clear error.
+At startup the NF logs one line, for example `HSS: transport=diameter(Sh) format=xml peer=fake-hss:3868`.
+
+docker-compose example:
+```yaml
+  ims-as:
+    environment:
+      - HSS_TRANSPORT=diameter        # Sh
+      - HSS_DATA_FORMAT=xml
+      - HSS_DIAMETER_HOST=fake-hss
+  dcsf:
+    environment:
+      - HSS_TRANSPORT=http            # N72
+      - HSS_DATA_FORMAT=json
+      - HSS_HTTP_API_ROOT=http://fake-hss:8090
+  fake-hss:
+    environment:
+      - HSS_SEED_FILE=/app/config/hss_seed.json
+```
+
+### 7.2 sys_config.json (optional, same settings)
+
+The same settings can also go in `config/sys_config.json` and `internal/config.Config`. Env vars override
+them:
 
 ```json
 "hss": {
@@ -304,14 +393,16 @@ Add to `config/sys_config.json` and to `internal/config.Config`:
 },
 "services": {
   "ims_as": { "...": "...",
-    "hss_protocol": "sh",                 // "sh" | "n71" | "none"
+    "hss_transport": "diameter",          // "diameter" (Sh) | "http" (N71) | "none"
+    "hss_data_format": "xml",             // "xml" | "json"
     "origin_host": "ims-as.ims.mnc001.mcc452.3gppnetwork.org",
     "service_indication": "DC-PROFILE",
     "profile_cache_sec": 600,
     "hss_fail_open": true
   },
   "dcsf": { "...": "...",
-    "hss_protocol": "n72",                // "sc" | "n72" | "none"
+    "hss_transport": "http",              // "diameter" (Sc) | "http" (N72) | "none"
+    "hss_data_format": "json",            // "xml" | "json"
     "origin_host": "dcsf.ims.mnc001.mcc452.3gppnetwork.org",
     "service_indication": "DCSF-DATA",
     "hss_fail_open": true
@@ -321,7 +412,7 @@ Add to `config/sys_config.json` and to `internal/config.Config`:
 
 (The comments above are explanatory only. The real file is plain JSON.)
 
-- `hss_protocol: "none"` (the default when the key is missing) keeps today's behaviour. No HSS is needed,
+- `HSS_TRANSPORT=none` / `hss_transport: "none"` (the default) keeps today's behaviour. No HSS is needed,
   so existing demos and tests are unaffected.
 - `origin_realm` is taken from `domains.ims`.
 - `hss_fail_open`: when the HSS is unavailable (`ErrUnavailable`), `true` treats the user as DC-allowed
@@ -364,12 +455,15 @@ Add to `config/sys_config.json` and to `internal/config.Config`:
   Data-Reference → Exp 5100 (`USER_DATA_NOT_RECOGNIZED`).
 - HTTP server: implements `GET`, `PUT` and `DELETE` on `/nhss-ims-sdm/v1/{imsUeId}/repository-data/{si}`
   (phase 2: `subscriptions` and notify), with ProblemDetails errors.
-- **One store** keyed by (public identity, service indication), so data written via Sh can be read via
-  N71 and the reverse. This checks the §4.2 decision.
+- **One store** keyed by (public identity, service indication). It holds the payload bytes as written,
+  whether XML element or JSON text. The Diameter view embeds XML as is and wraps JSON in `<Json>`; the HTTP
+  view base64-encodes the bytes. Data written via Sh can therefore be read via N71, and the reverse, in
+  either data format (§4.2).
+- Env: `HSS_SEED_FILE`, `HSS_DIAMETER_PORT` (3868), `HSS_HTTP_PORT` (8090), `HSS_DIAMETER_ORIGIN_HOST`.
 - Applies the §4.5 sequence rules exactly.
 - Seed file: `config/hss_seed.json`, for example
   `{"sip:1002@...": {"DC-PROFILE": "<DcProfile>…</DcProfile>"}}`.
-- `docker-compose.yml` gets a `fake-hss` service. NFs only use it when `hss_protocol` is not `"none"`.
+- `docker-compose.yml` gets a `fake-hss` service. NFs only use it when `HSS_TRANSPORT` is not `none`.
 
 ## 10. Testing
 
@@ -379,10 +473,12 @@ Add to `config/sys_config.json` and to `internal/config.Config`:
 | Unit: XML | Sh-Data round trip; `<Sh-Data/>` → not found; `RepositoryData` without `ServiceData` → not found; output validates against `ShDataType_Rel20.xsd` (test uses `xmllint` if available, otherwise skip) |
 | Unit: JSON | `RepositoryData` round trip; base64; ProblemDetails `cause` → Go error mapping (§5.4) |
 | Unit: sequence | `nextSeq(0..65535)`, wrap 65535 → 1; `Update` retries on `ErrOutOfSync` and stops after 3 attempts |
-| Integration (fake-hss) | Matrix of {IMS AS, DCSF} × {Diameter, HTTP}: get-missing → create(0) → get → update(1) → stale update(1) gets out-of-sync |
-| Integration: cross-protocol | Write via Sh, read via N71 (and Sc ↔ N72): identical bytes and sequence number |
+| Unit: payload | `EncodePayload`/`DecodePayload` for `xml` and `json`; auto-detect of XML, `<Json>`-wrapped and bare JSON; JSON containing `<`, `&` and `"` survives the `<Json>` wrapper |
+| Unit: config | Env overrides `sys_config.json`; invalid `HSS_TRANSPORT`/`HSS_DATA_FORMAT` or missing host/apiRoot → startup error |
+| Integration (fake-hss) | Matrix of {IMS AS, DCSF} × `HSS_TRANSPORT` {diameter, http} × `HSS_DATA_FORMAT` {xml, json} (8 runs): get-missing → create(0) → get → update(1) → stale update(1) gets out-of-sync |
+| Integration: cross-protocol / cross-format | Write via Sh with xml, read via N71 (and Sc ↔ N72); write with json, read with the other transport; reader auto-detects and decodes the same values and sequence number |
 | Peer | Watchdog: fake-hss stops answering DWR → client reconnects; requests during the outage return `ErrUnavailable` |
-| Behaviour | IMS AS: `DcEnabled=false` strips DC m-lines; DCSF: app not in `AllowedApp` → `REJECT_MEDIA`; `hss_protocol:"none"` → existing tests unchanged |
+| Behaviour | IMS AS: `DcEnabled=false` strips DC m-lines; DCSF: app not in `AllowedApp` → `REJECT_MEDIA`; `HSS_TRANSPORT=none` → existing tests unchanged |
 
 ## 11. Phasing
 
@@ -393,9 +489,8 @@ Add to `config/sys_config.json` and to `internal/config.Config`:
 ## 12. Open questions
 
 1. Is a real HSS available to test against? If so, which one, and does it support N71/N72 or only Sh?
-   That decides the default `hss_protocol`.
+   That decides the `HSS_TRANSPORT` to use.
 2. Should the HSS be unreachable → **fail open** (DC allowed)? This spec defaults to `true` so the demo
    keeps working.
-3. Payload format (§4.2): XML element in both protocols. If the HSS team wants JSON inside `serviceData`
-   instead, only `DcProfile`/`DcsfData` marshalling changes, but Sh would then have to wrap it (for
-   example `<ServiceData><Json>…</Json></ServiceData>`).
+3. ~~Payload format~~: resolved. It is selectable with `HSS_DATA_FORMAT=xml|json`, and reads auto-detect
+   (§4.2, §7.1). If a real HSS rejects the `<Json>` wrapper on Sh, use `xml` with that HSS.
